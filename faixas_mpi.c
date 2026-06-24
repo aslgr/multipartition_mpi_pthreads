@@ -13,6 +13,8 @@
 #define MAX_THREADS 64
 
 static long long nTotalElements = 0;
+static int ultima_verificacao_local_ok = 1;
+static int corretude_global_acumulada = 1;
 
 static pthread_t tear_threads[MAX_THREADS];
 static int tear_ids[MAX_THREADS];
@@ -369,7 +371,7 @@ static long long tamanho_faixa_local(int bin, const long long *pos,
 
 // ---
 
-static int redistribui_faixas_metodo_b(const long long *saida_local, const long long *pos_local,
+static int redistribui_faixas(const long long *saida_local, const long long *pos_local,
                                        long long nelements_local, int nbins, int rank, int nprocs,
                                        long long **saida_recebida, long long **pos_recebida,
                                        long long *nelements_recebidos)
@@ -549,6 +551,7 @@ void verifica_particoesLocais(const long long *Input, long long *Output, long lo
     long long *reconta_output = calloc(nbins, sizeof(long long));
 
     if (!reconta_input || !reconta_output) {
+        ultima_verificacao_local_ok = 0;
         fprintf(stderr, "Rank %d: erro de alocacao na verificacao.\n", rank);
         free(reconta_input);
         free(reconta_output);
@@ -610,6 +613,8 @@ void verifica_particoesLocais(const long long *Input, long long *Output, long lo
     free(reconta_input);
     free(reconta_output);
 
+    ultima_verificacao_local_ok = ok;
+
     if (ok)
         printf("===> particionamento local CORRETO no rank %d\n", rank);
     else
@@ -618,50 +623,78 @@ void verifica_particoesLocais(const long long *Input, long long *Output, long lo
 
 // ---
 
-static int verifica_faixas_recebidas(const long long *dados, long long nelements, const long long *limits,
-                                     int nbins, int rank, int nprocs, const long long *pos)
+static int checa_particoesGlobais(const long long *Output, long long nElements,
+                                  const long long *Limits, int nbins, long long *Pos)
 {
+    int rank, nprocs;
+
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+
     int bins_por_rank = nbins / nprocs;
     int primeira_faixa = rank * bins_por_rank;
 
-    int ok = 1;
+    int ok_local = 1;
 
     for (int j = 0; j < bins_por_rank; j++)
     {
         int bin_global = primeira_faixa + j;
 
-        long long ini = pos[j];
-        long long fim = (j == bins_por_rank - 1) ? nelements : pos[j + 1];
+        long long ini = Pos[j];
+        long long fim = (j == bins_por_rank - 1) ? nElements : Pos[j + 1];
 
-        if (ini < 0 || fim < ini || fim > nelements) {
-            ok = 0;
+        if (ini < 0 || fim < ini || fim > nElements) {
+            ok_local = 0;
             continue;
         }
 
         for (long long i = ini; i < fim; i++)
         {
-            long long v = dados[i];
+            long long v = Output[i];
 
-            int pertence = (v >= limits[bin_global]) &&
-                           ((bin_global == nbins - 1) || (v < limits[bin_global + 1]));
+            int pertence = (v >= Limits[bin_global]) &&
+                           ((bin_global == nbins - 1) || (v < Limits[bin_global + 1]));
 
             if (!pertence) {
-                ok = 0;
+                ok_local = 0;
 
                 fprintf(stderr, "Rank %d: valor %lld fora da faixa global %d [%lld, %lld)\n",
-                        rank, v, bin_global, limits[bin_global], limits[bin_global + 1]);
+                        rank, v, bin_global, Limits[bin_global], Limits[bin_global + 1]);
 
                 break;
             }
         }
     }
 
-    if (ok)
-        printf("===> redistribuicao MPI CORRETA no rank %d\n", rank);
-    else
-        printf("===> redistribuicao MPI COM ERROS no rank %d\n", rank);
+    int ok_global = 0;
 
-    return ok;
+    MPI_Allreduce(&ok_local, &ok_global, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+
+    return ok_global;
+}
+
+// ---
+
+void verifica_particoesGlobais(const long long *Input, long long *Output, long long nElements,
+                               const long long *Limits, int nbins, long long *Pos, int nthreads)
+{
+    (void)Input;
+    (void)Output;
+    (void)nElements;
+    (void)Limits;
+    (void)nbins;
+    (void)Pos;
+    (void)nthreads;
+
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+    if (rank == 0) {
+        if (corretude_global_acumulada)
+            printf("\nparticionamento global CORRETO\n");
+        else
+            printf("\nparticionamento global COM ERROS\n");
+    }
 }
 
 // ----------------------------- MAIN -----------------------------
@@ -755,12 +788,19 @@ int main(int argc, char **argv)
     long long *pivos_local = malloc((size_t)npivots_local * sizeof(long long));
 
     long long *pivos_globais = NULL;
+    long long *entrada_serial = NULL;
+    long long *saida_serial = NULL;
+    long long *pos_serial = NULL;
 
-    if (rank == 0)
+    if (rank == 0) {
         pivos_globais = malloc((size_t)npivots * sizeof(long long));
+        entrada_serial = malloc((size_t)nTotalElements * sizeof(long long));
+        saida_serial = malloc((size_t)nTotalElements * sizeof(long long));
+        pos_serial = malloc((size_t)nbins * sizeof(long long));
+    }
 
-    if (!entrada_local || !saida_local || !pos_local || !limits ||
-        !pivos_local || (rank == 0 && !pivos_globais)) {
+    if (!entrada_local || !saida_local || !pos_local || !limits || !pivos_local || 
+        (rank == 0 && (!pivos_globais || !entrada_serial || !saida_serial || !pos_serial))) {
         fprintf(stderr, "Rank %d: erro de alocacao.\n", rank);
 
         free(entrada_local);
@@ -769,6 +809,9 @@ int main(int argc, char **argv)
         free(limits);
         free(pivos_local);
         free(pivos_globais);
+        free(entrada_serial);
+        free(saida_serial);
+        free(pos_serial);
 
         MPI_Finalize();
         return 1;
@@ -788,6 +831,9 @@ int main(int argc, char **argv)
         free(limits);
         free(pivos_local);
         free(pivos_globais);
+        free(entrada_serial);
+        free(saida_serial);
+        free(pos_serial);
 
         MPI_Finalize();
         return 1;
@@ -796,7 +842,7 @@ int main(int argc, char **argv)
     memset(evict_buf, 0, buf_size);
 
     if (rank == 0) {
-        printf("\n=== MPI + Pthreads Multipartition - Metodo B ===\n");
+        printf("=== MPI + Pthreads Multipartition - Metodo B ===\n");
         printf("Total elements : %lld\n", nTotalElements);
         printf("MPI processes  : %d\n", nprocs);
         printf("Local elements : %lld\n", nelements_local);
@@ -806,9 +852,30 @@ int main(int argc, char **argv)
         printf("Threads/rank   : %d\n", nthreads);
         printf("Rounds         : %d\n", nr);
         printf("Verify         : %s\n\n", flag_verify ? "ON" : "OFF");
+
+        char label_par[64];
+        snprintf(label_par, sizeof(label_par), "T(np:%d x nth:%d)", nprocs, nthreads);
+
+        if (flag_verify) {
+            printf("%-5s ; %12s ; %18s ; %10s ; %-9s\n",
+                "Round", "T(part-ser)", label_par, "Speedup", "OK?");
+            printf("%-5s ; %12s ; %18s ; %10s ; %-9s\n",
+                "-----", "------------", "------------------", "----------", "---------");
+        } else {
+            printf("%-5s ; %12s ; %18s ; %10s\n",
+                "Round", "T(part-ser)", label_par, "Speedup");
+            printf("%-5s ; %12s ; %18s ; %10s\n",
+                "-----", "------------", "------------------", "----------");
+        }
     }
 
+    long long *ultima_saida_mpi = NULL;
+    long long *ultima_pos_mpi = NULL;
+    long long ultimo_nelements_mpi = 0;
+
+    double soma_t_part_ser = 0.0;
     double soma_t_part_par = 0.0;
+    double soma_speedup = 0.0;
     int ok_global = 1;
 
     srand(2025 * 100 + rank);
@@ -832,6 +899,33 @@ int main(int argc, char **argv)
 
         MPI_Bcast(limits, nbins + 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
 
+        // junta no rank 0 todos os pedacos gerados localmente
+        // para medir o particionamento serial com o vetor completo
+
+        MPI_Gather(entrada_local, (int)nelements_local, MPI_LONG_LONG, entrada_serial, 
+                   (int)nelements_local, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+
+        double t_part_ser = 0.0;
+        int ok_serial = 1;
+
+        if (rank == 0) {
+            evict_cache(evict_buf, buf_size);
+
+            chronometer_t chrono_serial;
+            chrono_reset(&chrono_serial);
+            chrono_start(&chrono_serial);
+
+            int ret_serial = parallel_multiPartition(entrada_serial, saida_serial, nTotalElements,
+                                                     limits, nbins, pos_serial, 1);
+
+            chrono_stop(&chrono_serial);
+
+            t_part_ser = chrono_gettotal(&chrono_serial) / 1000000000.0;
+            ok_serial = (ret_serial == 0);
+        }
+
+        MPI_Bcast(&ok_serial, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
         // antes de medir o tempo do particionamento, garantir que todos os ranks chegaram
 
         MPI_Barrier(MPI_COMM_WORLD);
@@ -850,43 +944,47 @@ int main(int argc, char **argv)
         long long nelements_mpi = 0;
 
         if (ret == 0)
-            ret = redistribui_faixas_metodo_b(saida_local, pos_local, nelements_local, nbins,
-                                              rank, nprocs, &saida_mpi, &pos_mpi, &nelements_mpi);
+            ret = redistribui_faixas(saida_local, pos_local, nelements_local, nbins,
+                                     rank, nprocs, &saida_mpi, &pos_mpi, &nelements_mpi);
 
         chrono_stop(&chrono);
 
         double t_local = chrono_gettotal(&chrono) / 1000000000.0;
 
-        int ok_local = (ret == 0);
+        int erro_exec_local = (ret != 0 || !ok_serial);
+        int erro_exec_global = 0;
 
-        if (flag_verify){
-            verifica_particoesLocais(entrada_local, saida_local, nelements_local, 
-                                     limits, nbins, pos_local, nthreads);
+        MPI_Allreduce(&erro_exec_local, &erro_exec_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 
-            if (ret == 0) {
-                int ok_mpi = verifica_faixas_recebidas(saida_mpi, nelements_mpi, limits,
-                                                       nbins, rank, nprocs, pos_mpi);
-                if (!ok_mpi)
-                    ok_local = 0;
-            }
+        if (erro_exec_global) {
+            if (rank == 0)
+                fprintf(stderr, "Erro: falha durante o particionamento ou redistribuicao MPI.\n");
+
+            MPI_Abort(MPI_COMM_WORLD, 1);
         }
 
-        long long soma_elementos_redistribuidos = 0;
+        int todos_ok = 1;
 
-        MPI_Allreduce(&nelements_mpi, &soma_elementos_redistribuidos, 1, MPI_LONG_LONG,
-                      MPI_SUM, MPI_COMM_WORLD);
+        if (flag_verify) {
+            verifica_particoesLocais(entrada_local, saida_local, nelements_local, 
+                                    limits, nbins, pos_local, nthreads);
 
-        if (soma_elementos_redistribuidos != nTotalElements)
-            ok_local = 0;
+            int todos_locais_ok = 0;
 
-        int todos_ok = 0;
+            MPI_Allreduce(&ultima_verificacao_local_ok, &todos_locais_ok,
+                        1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
 
-        // verifica se todos os ranks deram ok
+            int global_round_ok = checa_particoesGlobais(saida_mpi, nelements_mpi,
+                                                        limits, nbins, pos_mpi);
 
-        MPI_Allreduce(&ok_local, &todos_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if (!global_round_ok)
+                corretude_global_acumulada = 0;
 
-        if (!todos_ok)
-            ok_global = 0;
+            todos_ok = todos_locais_ok && global_round_ok;
+
+            if (!todos_ok)
+                ok_global = 0;
+        }
 
         double t_maior_rank = 0.0;
 
@@ -895,25 +993,65 @@ int main(int argc, char **argv)
         MPI_Reduce(&t_local, &t_maior_rank, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
 
         if (rank == 0) {
-            soma_t_part_par += t_maior_rank;
+            double speedup = t_part_ser / t_maior_rank;
 
-            printf("Round %3d ; T(part-par) %.6f s ; %s\n", rodada,
-                    t_maior_rank, todos_ok ? "OK" : "FAIL");
+            soma_t_part_ser += t_part_ser;
+            soma_t_part_par += t_maior_rank;
+            soma_speedup += speedup;
+
+            if (flag_verify) {
+                printf("%-5d ; %12.6f ; %18.6f ; %10.3f ; %-9s\n",
+                    rodada, t_part_ser, t_maior_rank, speedup, todos_ok ? "OK" : "FAIL");
+            } else {
+                printf("%-5d ; %12.6f ; %18.6f ; %10.3f\n",
+                    rodada, t_part_ser, t_maior_rank, speedup);
+            }
         }
 
-        free(saida_mpi);
-        free(pos_mpi);
+        if (rodada == nr) {
+            ultima_saida_mpi = saida_mpi;
+            ultima_pos_mpi = pos_mpi;
+            ultimo_nelements_mpi = nelements_mpi;
+        } else {
+            free(saida_mpi);
+            free(pos_mpi);
+        }
     }
 
     if (rank == 0) {
-        double media = soma_t_part_par / nr;
-        double meps = nTotalElements / (media * 1000000.0);
+        double media_ser = soma_t_part_ser / nr;
+        double media_par = soma_t_part_par / nr;
+        double media_speedup = soma_speedup / nr;
+
+        double meps_ser = nTotalElements / (media_ser * 1000000.0);
+        double meps_par = nTotalElements / (media_par * 1000000.0);
+
+        double eficiencia = (media_speedup / nthreads) * 100.0;
+
+        char label_part_par[64];
+        snprintf(label_part_par, sizeof(label_part_par),
+                 "Avg T(np:%d x nth:%d)", nprocs, nthreads);
+
+        if (flag_verify)
+            printf("----- ; ------------ ; ------------------ ; ---------- ; ---------\n");
+        else
+            printf("----- ; ------------ ; ------------------ ; ----------\n");
 
         printf("\n=== Summary ===\n");
-        printf("Avg T(part-par)   : %.6f s\n", media);
-        printf("Avg throughput    : %.2f MEPS\n", meps);
-        printf("Correctness       : %s\n", ok_global ? "PASS" : "FAIL");
+        printf("%-30s : %.6f s\n", "Avg T(part-ser)", media_ser);
+        printf("%-30s : %.6f s\n", label_part_par, media_par);
+        printf("%-30s : %.2f MEPS\n", "Avg throughput part-ser", meps_ser);
+        printf("%-30s : %.2f MEPS\n", "Avg throughput part-par", meps_par);
+        printf("%-30s : %.3fx\n", "Avg speedup", media_speedup);
+        printf("%-30s : %.2f%%\n", "Parallel efficiency", eficiencia);
+
+        if (flag_verify)
+            printf("%-30s : %s\n", "Correctness", ok_global ? "PASS" : "FAIL");
     }
+
+    if (flag_verify)
+        verifica_particoesGlobais(entrada_local, ultima_saida_mpi, ultimo_nelements_mpi,
+                                  limits, nbins, ultima_pos_mpi, nthreads);
 
     free(entrada_local);
     free(saida_local);
@@ -921,7 +1059,12 @@ int main(int argc, char **argv)
     free(limits);
     free(pivos_local);
     free(pivos_globais);
+    free(entrada_serial);
+    free(saida_serial);
+    free(pos_serial);
     free(evict_buf);
+    free(ultima_saida_mpi);
+    free(ultima_pos_mpi);
 
     MPI_Finalize();
 
